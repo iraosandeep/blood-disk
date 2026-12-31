@@ -1,0 +1,69 @@
+namespace disk.lib
+
+test "bytes are shown in readable units" {
+    assert format_bytes(0) == "0 B"
+    assert format_bytes(999) == "999 B"
+    assert format_bytes(1024) == "1.0 KB"
+    assert format_bytes(1536) == "1.5 KB"
+    assert format_bytes(1024 * 1024) == "1.0 MB"
+    assert format_bytes(1024 * 1024 * 1024) == "1.0 GB"
+    assert format_bytes(12 * 1024 * 1024 * 1024 + 300 * 1024 * 1024) == "12.2 GB"
+    assert format_bytes(460 * 1024 * 1024 * 1024) == "460 GB"
+    assert format_bytes(1024 * 1024 * 1024 * 1024) == "1.0 TB"
+}
+
+test "counts get thousands separators" {
+    assert format_count(0) == "0"
+    assert format_count(999) == "999"
+    assert format_count(1000) == "1,000"
+    assert format_count(48201) == "48,201"
+    assert format_count(1234567) == "1,234,567"
+}
+
+test "home folder is shown as a tilde" {
+    assert short_path("/Users/me", "/Users/me") == "~"
+    assert short_path("/Users/me", "/Users/me/Library/Caches") == "~/Library/Caches"
+    assert short_path("/Users/me", "/Users/meow/x") == "/Users/meow/x"
+    assert short_path("C:\\Users\\me", "C:\\Users\\me\\AppData") == "~\\AppData"
+    assert short_path("", "/tmp/x") == "/tmp/x"
+}
+
+test "macOS df keeps the system and data volumes" {
+    let text = "Filesystem     1024-blocks      Used Available Capacity  Mounted on\n/dev/disk3s1s1   482746452  19186088  28071580    41%    /\ndevfs            204     204     0   100%   /dev\n/dev/disk3s6     482746452  10486452  28071580    28%    /System/Volumes/VM\n/dev/disk3s5     482746452 398416584  28071580    94%    /System/Volumes/Data\nmap auto_home    0 0 0 100% /System/Volumes/Data/home\n"
+    let rows = parse_df(text, true)
+    assert rows == [
+        Drive { mount: "/", total: 482746452 * 1024, free: 28071580 * 1024, use_pct: 41 },
+        Drive { mount: "/System/Volumes/Data", total: 482746452 * 1024, free: 28071580 * 1024, use_pct: 94 },
+    ]
+}
+
+test "df keeps mount points with spaces" {
+    let text = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/disk4s1 100000 50000 50000 50% /Volumes/My Backup Drive\n"
+    let rows = parse_df(text, true)
+    assert rows.len() == 1 && rows[0].mount == "/Volumes/My Backup Drive"
+}
+
+test "linux df skips pseudo filesystems" {
+    let text = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sda2 100000 40000 60000 40% /\ntmpfs 8000 0 8000 0% /dev/shm\n/dev/loop0 64000 64000 0 100% /snap/core20/1\n/dev/sdb1 200000 100000 100000 50% /home\n"
+    let rows = parse_df(text, false)
+    assert rows.len() == 2
+    assert rows[0].mount == "/" && rows[0].use_pct == 40
+    assert rows[1].mount == "/home" && rows[1].total == 200000 * 1024
+}
+
+test "windows drives are read from tabs" {
+    let rows = parse_windows_drives("C:\t500000000000\t200000000000\r\nD:\t0\t0\r\n")
+    assert rows.len() == 1
+    assert rows[0] == Drive { mount: "C:", total: 500000000000, free: 200000000000, use_pct: 60 }
+}
+
+test "cache folders are listed for each system" {
+    let mac = candidates_for("/Users/me", .MacOs)
+    let linux = candidates_for("/home/me", .Linux)
+    let win = candidates_for("C:\\Users\\me", .Windows)
+    assert mac.len() > 5 && linux.len() > 5 && win.len() > 5
+    assert mac[0].label == "Trash" && base_name(mac[1].path) == "Caches"
+    assert linux[0].label == "Trash" && base_name(linux[1].path) == ".cache"
+    assert win[0].label == "Temp files" && base_name(win[0].path) == "Temp"
+    assert candidates_for("", .Linux).is_empty()
+}

@@ -1,0 +1,85 @@
+/// Shows where disk space goes: drives, largest folders and files, and known caches.
+namespace disk
+
+const USAGE: str = "usage: blood-disk [--once] [FOLDER]\n\nShows where disk space goes: drives, largest folders and files, and caches.\nScans FOLDER (default: your home folder).\n--once prints one reading as text and exits.\n"
+
+struct Options { root: str, once: bool }
+
+/// `.None` means the arguments were wrong or asked for help.
+fn parse_args(args: Vec<str>) -> Option<Options> {
+    let o = Options { root: "", once: false }
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--once" {
+            o.once = true
+            i += 1
+        } else if args[i].starts_with("-") {
+            return .None
+        } else {
+            if !o.root.is_empty() { return .None }
+            o.root = args[i].clone()
+            i += 1
+        }
+    }
+    .Some(o)
+}
+
+/// Sends `msg` to the screen. Returns false once the screen has closed.
+fn post(inbox: std.sync.Channel<Msg>, waker: terminal.Waker, move msg: Msg) -> bool needs { terminal.TermWakeSys } {
+    if inbox.try_send(move msg) is .Err(.Closed { .. }) { return false }
+    let _ = waker.wake()
+    true
+}
+
+/// Prints one reading of every pane. Returns false if any pane failed.
+fn print_once(root: str, home: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let s = State.new(root, home)
+    let _ = update(mut s, read_drives())
+    let _ = update(mut s, read_scan(root))
+    let _ = update(mut s, read_cleanup(home))
+    let text = as_text(s)
+    let written = try { std.sys.Stdio.write_out(text)?; true } catch { std.sys.IoError { .. } => false }
+    let ok = written
+    for e in s.errors { if !e.is_empty() { ok = false } }
+    ok
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let .Some(options) = parse_args(std.os.args()) else {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+        let raw_home = std.sys.home_dir() ?? ""
+        let home = if raw_home.is_empty() { "" } else { std.path.resolve(raw_home) ?? raw_home.clone() }
+        let wanted = if options.root.is_empty() { if home.is_empty() { "." } else { home.clone() } } else { options.root.clone() }
+        let root = std.path.resolve(wanted) ?? wanted.clone()
+        if options.once { return if print_once(root, home) { 0 } else { 1 } }
+        let config = tui.RunConfig { title: "disk" }
+        let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let waker = wake.waker()
+        let inbox = std.sync.Channel.new<Msg>(64)
+        defer std.sync.Channel.release(move inbox)
+        let state = State.new(root, home)
+        let status: i32 = 1
+        scope {
+            let drives = fork { while post(inbox, waker, read_drives()) && disk.lib.pause(5) {} }
+            let scan = fork { while post(inbox, waker, read_scan(root)) && disk.lib.pause(120) {} }
+            // Caches change slowly and can hold a lot of files, so this refreshes less often.
+            let cleanup = fork { while post(inbox, waker, read_cleanup(home)) && disk.lib.pause(600) {} }
+            status = tui.run(
+                mut rt, mut state, config, wake, inbox,
+                { mut s, mut v => draw(mut s, mut v) },
+                { mut s, move msg => update(mut s, move msg) },
+                { mut s, ev, _ => on_event(mut s, ev) },
+            )
+            std.sync.Channel.close(inbox)
+            std.tasks.Task.cancel(move drives)
+            std.tasks.Task.cancel(move scan)
+            std.tasks.Task.cancel(move cleanup)
+        }
+        if status == 0 { 0 } else { 1 }
+    }
+}

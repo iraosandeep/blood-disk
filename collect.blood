@@ -1,0 +1,37 @@
+/// Gathers what each pane shows.
+namespace disk
+
+pub enum Msg {
+    Drives { rows: Vec<disk.lib.Drive> },
+    Scanned { scan: Scan },
+    Cleanup { rows: Vec<CleanupRow> },
+    Failed { pane: u64, reason: str },
+    Focus { pane: u64 },
+}
+
+pub fn read_drives() -> Msg needs { std.sys.Process } {
+    match disk.lib.drives() {
+        .Ok(rows) => .Drives { rows },
+        .Err(reason) => .Failed { pane: DRIVES, reason: reason.clone() },
+    }
+}
+
+pub fn read_scan(root: str) -> Msg needs { std.sys.Fs, std.tasks.Tasks } {
+    match scan_root(root) {
+        .Ok(scan) => .Scanned { scan },
+        .Err(reason) => .Failed { pane: FOLDERS, reason: reason.clone() },
+    }
+}
+
+/// Sizes each known cache folder under `home`; folders that are missing or empty are left out.
+pub fn read_cleanup(home: str) -> Msg needs { std.sys.Fs, std.tasks.Tasks } {
+    let cands = disk.lib.cleanup_candidates(home)
+    let sizes = std.tasks.par_map(cands) { c => dir_bytes(c.path) }
+    let rows: Vec<CleanupRow> = []
+    for i in 0..cands.len() {
+        if sizes[i] > 0 {
+            rows.push(CleanupRow { label: cands[i].label.clone(), path: cands[i].path.clone(), bytes: sizes[i] })
+        }
+    }
+    .Cleanup { rows }
+}

@@ -1,0 +1,153 @@
+name: build
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+permissions:
+  contents: read
+env:
+  BLOOD_VERSION: 0.0.28
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: macos-arm64, os: macos-15 }
+          - { target: linux-x64, os: ubuntu-24.04, cpu: generic }
+          - { target: linux-arm64, os: ubuntu-24.04-arm, cpu: generic }
+          - { target: windows-x64, os: windows-2022, cpu: x86-64, exe: .exe }
+    env:
+      BLOOD_CPU: ${{ matrix.cpu }}
+      # Without this, Linux programs need glibc 2.36, which Ubuntu 22.04 does not have.
+      BLOOD_NO_RELR: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood
+        if: runner.os != 'Windows'
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh" -o "$RUNNER_TEMP/install.sh"
+          sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Install Blood (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Invoke-WebRequest "https://raw.githubusercontent.com/anomalyco/blood/v$env:BLOOD_VERSION/tools/install/install.ps1" -OutFile "$env:RUNNER_TEMP\install.ps1"
+          & "$env:RUNNER_TEMP\install.ps1" -Version $env:BLOOD_VERSION
+          "$env:LOCALAPPDATA\Programs\Blood\bin" >> $env:GITHUB_PATH
+      - run: |
+          [ -n "$BLOOD_CPU" ] || unset BLOOD_CPU
+          blood check
+          blood test
+          blood lint
+      - name: Build
+        run: |
+          [ -n "$BLOOD_CPU" ] || unset BLOOD_CPU
+          mkdir dist
+          blood build disk.main -o "dist/blood-disk${{ matrix.exe }}"
+      - name: Check that older Linux systems can start it
+        if: runner.os == 'Linux'
+        run: |
+          for app in dist/*; do
+            needs=$(objdump -p "$app" | grep -o 'GLIBC_[A-Z0-9_.]*' | sort -Vu)
+            echo "$app:" $needs
+            if echo "$needs" | grep -q ABI_DT_RELR; then exit 1; fi
+            newest=$(echo "$needs" | grep -E '^GLIBC_[0-9.]+$' | tail -1)
+            [ "$(printf '%s\n' "$newest" GLIBC_2.34 | sort -V | tail -1)" = GLIBC_2.34 ]
+          done
+      - name: Read this folder
+        run: |
+          ./dist/blood-disk --once . | tee out.txt
+          grep -Eq "^Drives: [1-9][0-9]*" out.txt
+          grep -Eq "^Folders: [1-9][0-9]*" out.txt
+          grep -Eq "^Files: [1-9][0-9]*" out.txt
+          grep -Eq "^Cleanup: [0-9]+" out.txt
+      - name: Open in a terminal
+        run: |
+          py=python3
+          if [ "$RUNNER_OS" = Windows ]; then py=python; $py -m pip install --quiet pywinpty; fi
+          $py scripts/smoke_tui.py Drives ./dist/blood-disk${{ matrix.exe }} .
+      - name: Package
+        run: |
+          cd dist
+          if [ "$RUNNER_OS" = Windows ]; then 7z a "../blood-disk-${{ matrix.target }}.zip" ./*.exe
+          else tar -czf "../blood-disk-${{ matrix.target }}.tar.gz" blood-disk; fi
+      - name: Build for Intel Macs
+        if: matrix.target == 'macos-arm64'
+        run: |
+          mkdir intel
+          blood build disk.main --target macos-x64 -o intel/blood-disk
+          tar -czf blood-disk-macos-x64.tar.gz -C intel blood-disk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: blood-disk-*
+          if-no-files-found: error
+
+  intel-mac:
+    name: macos-x64
+    needs: build
+    runs-on: macos-15-intel
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: macos-arm64 }
+      - run: |
+          tar -xzf blood-disk-macos-x64.tar.gz
+          ./blood-disk --once . | tee out.txt
+          grep -Eq "^Drives: [1-9][0-9]*" out.txt
+          grep -Eq "^Folders: [1-9][0-9]*" out.txt
+          python3 scripts/smoke_tui.py Drives ./blood-disk .
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, intel-mac]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { path: files, merge-multiple: true }
+      - run: |
+          cd files
+          sha256sum blood-disk-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$GITHUB_REF_NAME" --generate-notes ./*
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  # Installs the published release the way the README says to.
+  install:
+    name: install on ${{ matrix.os }}
+    needs: release
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-15-intel, ubuntu-22.04, ubuntu-24.04-arm, windows-2022]
+    env:
+      VERSION: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+      - if: runner.os != 'Windows'
+        run: |
+          sh install.sh
+          "$HOME/.local/bin/blood-disk" --once .
+      - if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          Get-Content -Raw install.ps1 | Invoke-Expression
+          $dir = "$env:LOCALAPPDATA\Programs\blood-disk"
+          & "$dir\blood-disk.exe" --once .
+          if ($LASTEXITCODE) { exit 1 }
+          if ([Environment]::GetEnvironmentVariable('Path', 'User') -notlike "*$dir*") { throw 'not on PATH' }

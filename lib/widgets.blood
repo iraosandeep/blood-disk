@@ -1,0 +1,27 @@
+/// Screen pieces and timing.
+namespace disk.lib
+
+pub fn column(title: str, width: tui.Sizing, right: bool = false) -> tui.kit.TableCol {
+    tui.kit.TableCol { title: title.clone(), width, align: if right { .End } else { .Start }, sortable: false }
+}
+
+pub fn hint(key: str, label: str) -> tui.kit.KeyHint { tui.kit.KeyHint { key: key.clone(), label: label.clone() } }
+
+/// Applies one key press to a filter being typed.
+pub fn edit_filter(mut text: str, mut typing: bool, code: u32) {
+    if code == terminal.KEY_ESCAPE {
+        text = ""
+        typing = false
+    } else if code == terminal.KEY_ENTER {
+        typing = false
+    } else if code == terminal.KEY_BACKSPACE {
+        if text.len() > 0 { text = text[0..std.text.char_start_before(text, text.len())].clone() }
+    } else if code >= 0x20 && code < 0x7f {
+        std.text.push_scalar(mut text, code)
+    }
+}
+
+/// Waits between samples. Returns false when the app is closing.
+pub fn pause(seconds: i64) -> bool needs { std.tasks.Tasks } {
+    try { std.tasks.sleep(std.time.seconds(seconds))?; true } catch { std.tasks.Cancelled { .. } => false }
+}

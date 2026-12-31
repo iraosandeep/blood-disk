@@ -1,0 +1,160 @@
+/// Reads drives and lists known cache folders on macOS, Linux and Windows. The parsers are pure, so
+/// every system's tests cover all three formats.
+namespace disk.lib
+
+@derive(Eq, Show)
+pub struct Drive {
+    pub mount: str,
+    pub total: u64,
+    pub free: u64,
+    /// How full the drive is, as shown by the system.
+    pub use_pct: u64,
+}
+
+/// A folder that tools fill with files they can make again.
+@derive(Eq, Show)
+pub struct Candidate { pub label: str, pub path: str }
+
+const WINDOWS_DRIVES: str = r"$ErrorActionPreference='SilentlyContinue';[Console]::OutputEncoding=[Text.Encoding]::UTF8;Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3'|%{@($_.DeviceID,[long]$_.Size,[long]$_.FreeSpace) -join [char]9}"
+
+/// Runs a program and returns its output, or `.Err` with a short reason to show.
+pub fn capture(program: str, args: Vec<str>, seconds: u64) -> Result<std.sys.Output, str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, seconds * 1_000_000_000)
+    try {
+        .Ok(std.sys.Process.run_status(cmd)?)
+    } catch {
+        std.sys.IoError { kind, .. } => .Err(if kind is .TimedOut { "${program} timed out" } else { "could not run ${program}" })
+    }
+}
+
+/// Drops the system's helper mounts and pseudo filesystems that only add noise.
+fn keep_drive(fs: str, mount: str, macos: bool) -> bool {
+    if macos {
+        if fs.starts_with("devfs") || fs.starts_with("map ") { return false }
+        if mount.starts_with("/System/Volumes/") && mount != "/System/Volumes/Data" { return false }
+        if mount.starts_with("/Library/Developer/CoreSimulator") { return false }
+        return true
+    }
+    if fs == "tmpfs" || fs == "devtmpfs" || fs == "udev" || fs == "squashfs" || fs == "nsfs" || fs == "none" { return false }
+    if mount.starts_with("/proc") || mount.starts_with("/sys") || mount.starts_with("/dev") { return false }
+    if mount.starts_with("/run") || mount.starts_with("/snap") { return false }
+    true
+}
+
+/// Parses `df -kP -l`. The mount point is the rest of the line, so spaces in it are kept.
+pub fn parse_df(text: str, macos: bool) -> Vec<Drive> {
+    let out: Vec<Drive> = []
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() { continue }
+        let at: u64 = 0
+        let fs = next_field(trimmed, mut at)
+        if fs == "Filesystem" { continue }
+        let blocks = next_field(trimmed, mut at)
+        let _used = next_field(trimmed, mut at)
+        let avail = next_field(trimmed, mut at)
+        let capacity = next_field(trimmed, mut at)
+        let mount = trimmed[at..trimmed.len()].trim()
+        if mount.is_empty() || !keep_drive(fs, mount, macos) { continue }
+        let .Some(total_kb) = number(blocks) else { continue }
+        let .Some(free_kb) = number(avail) else { continue }
+        out.push(Drive {
+            mount: mount.clone(),
+            total: total_kb * 1024,
+            free: free_kb * 1024,
+            use_pct: number(capacity.replace("%", "")) ?? 0,
+        })
+    }
+    out
+}
+
+/// Parses the tab-separated rows of `WINDOWS_DRIVES`.
+pub fn parse_windows_drives(text: str) -> Vec<Drive> {
+    let out: Vec<Drive> = []
+    for line in text.lines() {
+        let f = line.trim().split("\t")
+        if f.len() < 3 { continue }
+        let total = std.num.parse_u64(f[1].trim()) ?? 0
+        let free = std.num.parse_u64(f[2].trim()) ?? 0
+        if total == 0 { continue }
+        let used = total - std.num.min(free, total)
+        out.push(Drive { mount: f[0].trim().clone(), total, free, use_pct: used * 100 / total })
+    }
+    out
+}
+
+fn df_from(args: Vec<str>, macos: bool) -> Result<Vec<Drive>, str> needs { std.sys.Process } {
+    match capture("df", args, 10) {
+        .Ok(out) => if out.status is .Code { code: 0 } { .Ok(parse_df(out.stdout, macos)) } else { .Err(first_line(out.stderr)) },
+        .Err(reason) => .Err(reason.clone()),
+    }
+}
+
+/// Every local drive, or `.Err` with a short reason to show.
+pub fn drives() -> Result<Vec<Drive>, str> needs { std.sys.Process } {
+    match std.os.target() {
+        .Windows => match capture("powershell", ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_DRIVES], 20) {
+            .Ok(out) => if out.status is .Code { code: 0 } { .Ok(parse_windows_drives(out.stdout)) } else { .Err(first_line(out.stderr)) },
+            .Err(reason) => .Err(reason.clone()),
+        },
+        .Linux => df_from(["-kP", "-l"].to_vec(), false),
+        _ => df_from(["-kP", "-l"].to_vec(), true),
+    }
+}
+
+fn join_rel(home: str, rel: str) -> str {
+    let p = home.clone()
+    for part in rel.split("/") { p = std.path.join(p, part) }
+    p
+}
+
+fn add(mut out: Vec<Candidate>, label: str, home: str, rel: str) {
+    out.push(Candidate { label: label.clone(), path: join_rel(home, rel) })
+}
+
+/// Cache and temp folders for `os` under `home`. These are only reported, never changed.
+pub fn candidates_for(home: str, os: std.os.Os) -> Vec<Candidate> {
+    let out: Vec<Candidate> = []
+    if home.is_empty() { return out }
+    if os is .MacOs {
+        add(mut out, "Trash", home, ".Trash")
+        add(mut out, "App caches", home, "Library/Caches")
+        add(mut out, "Logs", home, "Library/Logs")
+        add(mut out, "Xcode build", home, "Library/Developer/Xcode/DerivedData")
+        add(mut out, "Xcode devices", home, "Library/Developer/Xcode/iOS DeviceSupport")
+        add(mut out, "Simulator cache", home, "Library/Developer/CoreSimulator/Caches")
+        add(mut out, "npm cache", home, ".npm")
+        add(mut out, "pnpm store", home, "Library/pnpm")
+        add(mut out, "User cache", home, ".cache")
+        add(mut out, "Cargo registry", home, ".cargo/registry")
+        add(mut out, "Go modules", home, "go/pkg/mod")
+        add(mut out, "Gradle cache", home, ".gradle/caches")
+        add(mut out, "Maven repo", home, ".m2/repository")
+    } else if os is .Windows {
+        add(mut out, "Temp files", home, "AppData/Local/Temp")
+        add(mut out, "npm cache", home, "AppData/Local/npm-cache")
+        add(mut out, "pnpm store", home, "AppData/Local/pnpm")
+        add(mut out, "Yarn cache", home, "AppData/Local/Yarn/Cache")
+        add(mut out, "Cargo registry", home, ".cargo/registry")
+        add(mut out, "Go modules", home, "go/pkg/mod")
+        add(mut out, "Gradle cache", home, ".gradle/caches")
+        add(mut out, "Maven repo", home, ".m2/repository")
+    } else if os is .Linux {
+        add(mut out, "Trash", home, ".local/share/Trash")
+        add(mut out, "App caches", home, ".cache")
+        add(mut out, "npm cache", home, ".npm")
+        add(mut out, "pnpm store", home, ".local/share/pnpm/store")
+        add(mut out, "Cargo registry", home, ".cargo/registry")
+        add(mut out, "Go modules", home, "go/pkg/mod")
+        add(mut out, "Gradle cache", home, ".gradle/caches")
+        add(mut out, "Maven repo", home, ".m2/repository")
+        add(mut out, "Container store", home, ".local/share/containers")
+    }
+    out
+}
+
+pub fn cleanup_candidates(home: str) -> Vec<Candidate> {
+    candidates_for(home, std.os.target())
+}

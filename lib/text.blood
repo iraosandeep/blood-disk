@@ -1,0 +1,63 @@
+/// Small text and size helpers.
+namespace disk.lib
+
+/// The next space-separated field at or after `at`; moves `at` past it.
+pub fn next_field(line: str, mut at: u64) -> str {
+    while at < line.len() && line.byte(at) == ' ' { at += 1 }
+    let start = at
+    while at < line.len() && line.byte(at) != ' ' { at += 1 }
+    line[start..at].clone()
+}
+
+pub fn number(s: str) -> Option<u64> {
+    let n: Option<u64> = try std.num.parse_u64(s)
+    n
+}
+
+/// The last part of a path that uses either kind of slash.
+pub fn base_name(path: str) -> str {
+    let parts = path.replace("\\", "/").split("/")
+    let last = parts[parts.len() - 1].clone()
+    if last.is_empty() { path.clone() } else { last }
+}
+
+pub fn first_line(s: str) -> str {
+    let lines = s.trim().lines()
+    if lines.len() > 0 { lines[0].clone() } else { "" }
+}
+
+/// A size with one decimal below 100 units, e.g. "1.5 GB", "12.3 MB" or "460 GB".
+pub fn format_bytes(bytes: u64) -> str {
+    let units = ["B", "KB", "MB", "GB", "TB", "PB"]
+    let i: u64 = 0
+    let scale: u64 = 1
+    while i + 1 < units.len() && bytes >= scale * 1024 {
+        scale *= 1024
+        i += 1
+    }
+    if i == 0 { return "${bytes} B" }
+    let whole = bytes / scale
+    if whole >= 100 { return "${whole} ${units[i]}" }
+    let tenth = (bytes % scale) * 10 / scale
+    "${whole}.${tenth} ${units[i]}"
+}
+
+/// A count with thousands separators, e.g. "48,201".
+pub fn format_count(n: u64) -> str {
+    let digits = "${n}"
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1].clone())
+    }
+    out
+}
+
+/// Replaces a leading home folder with `~`.
+pub fn short_path(home: str, path: str) -> str {
+    if home.is_empty() || !path.starts_with(home) { return path.clone() }
+    if path.len() == home.len() { return "~" }
+    let next = path.byte(home.len())
+    if next == '/' || next == '\\' { return "~${path[home.len()..path.len()]}" }
+    path.clone()
+}

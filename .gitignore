@@ -1,0 +1,8 @@
+.blood/
+/dist/
+/blood-disk
+*.exe
+*.pdb
+*.o
+*.obj
+.DS_Store

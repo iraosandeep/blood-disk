@@ -1,0 +1,120 @@
+namespace disk
+
+fn sample() -> State {
+    let s = State.new("/Users/me", "/Users/me")
+    let _ = update(mut s, .Drives { rows: [
+        disk.lib.Drive { mount: "/System/Volumes/Data", total: 460 * 1024 * 1024 * 1024, free: 27 * 1024 * 1024 * 1024, use_pct: 94 },
+        disk.lib.Drive { mount: "/Volumes/MyDisk", total: 64 * 1024 * 1024 * 1024, free: 50 * 1024 * 1024 * 1024, use_pct: 22 },
+    ] })
+    let _ = update(mut s, .Scanned { scan: Scan {
+        folders: [
+            FolderRow { name: "Library", bytes: 45 * 1024 * 1024 * 1024, files: 1000 },
+            FolderRow { name: "Photos", bytes: 10 * 1024 * 1024 * 1024, files: 200 },
+        ],
+        files: [
+            FileRow { path: "Library/Caches/big.bin", bytes: 8 * 1024 * 1024 * 1024 },
+            FileRow { path: "Photos/holiday.mov", bytes: 3 * 1024 * 1024 * 1024 },
+        ],
+        total: 55 * 1024 * 1024 * 1024,
+        file_count: 1200,
+        skipped: 0,
+    } })
+    let _ = update(mut s, .Cleanup { rows: [
+        CleanupRow { label: "App caches", path: "/Users/me/Library/Caches", bytes: 8 * 1024 * 1024 * 1024 },
+        CleanupRow { label: "npm cache", path: "/Users/me/.npm", bytes: 512 * 1024 * 1024 },
+    ] })
+    s
+}
+
+fn key(code: u32, mods: u8 = 0) -> terminal.Event { .Key { code, mods, kind: terminal.KEY_PRESS } }
+
+test "a wide screen shows all four panes" {
+    let s = sample()
+    let app = tui.TestApp.new<Msg>(120, 30)
+    app.draw { mut v => draw(mut s, mut v) }
+    for text in ["/System/Volumes/Data", "27.0 GB", "94%", "Library", "81%", "Library/Caches/big.bin", "App caches", "~/Library/Caches", "1,200 files"] {
+        assert app.contains(text)
+    }
+}
+
+test "a small screen shows only the active pane" {
+    let s = sample()
+    let app = tui.TestApp.new<Msg>(60, 15)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("/System/Volumes/Data") && !app.contains("Library/Caches/big.bin")
+    let _ = on_event(mut s, key(terminal.KEY_TAB))
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("Library/Caches/big.bin") == false
+    assert app.contains("Photos") && !app.contains("/Volumes/MyDisk")
+}
+
+test "filtering hides other rows and escape clears it" {
+    let s = sample()
+    let typed: Vec<u32> = ['/', 'M', 'y', 'q']
+    for c in typed { let _ = on_event(mut s, key(c)) }
+    assert s.filter == "Myq" && visible(s, DRIVES).is_empty()
+    let _ = on_event(mut s, key(terminal.KEY_BACKSPACE))
+    assert visible(s, DRIVES).len() == 1
+    let _ = on_event(mut s, key(terminal.KEY_ESCAPE))
+    assert visible(s, DRIVES).len() == 2 && !s.filtering
+}
+
+test "number keys switch panes and enter zooms" {
+    let s = sample()
+    let _ = on_event(mut s, key('4'))
+    assert s.active == CLEANUP
+    let _ = on_event(mut s, key(terminal.KEY_ENTER))
+    assert s.zoomed
+}
+
+test "a failed scan keeps the old rows and shows why" {
+    let s = sample()
+    let _ = update(mut s, .Failed { pane: FOLDERS, reason: "could not read folder" })
+    let app = tui.TestApp.new<Msg>(120, 30)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("could not read folder") && app.contains("Photos")
+}
+
+test "as_text lists every pane" {
+    let s = sample()
+    let text = as_text(s)
+    assert text.contains("Root: ~")
+    assert text.contains("Drives: 2") && text.contains("94% used")
+    assert text.contains("Folders: 2") && text.contains("Library")
+    assert text.contains("Files: 2") && text.contains("Photos/holiday.mov")
+    assert text.contains("Cleanup: 2") && text.contains("~/Library/Caches")
+}
+
+test "arguments" {
+    let .Some(o) = parse_args(["--once", "code"]) else { assert false; return }
+    assert o.once && o.root == "code"
+    let .Some(plain) = parse_args([]) else { assert false; return }
+    assert !plain.once && plain.root == ""
+    assert parse_args(["--help"]) is .None
+    assert parse_args(["a", "b"]) is .None
+}
+
+test "scan sums folders and keeps the largest files" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let root = "scan-root"
+        let docs = std.path.join(root, "docs")
+        let sub = std.path.join(docs, "sub")
+        let pics = std.path.join(root, "pics")
+        std.sys.Fs.make_dir_all(sub)?
+        std.sys.Fs.make_dir_all(pics)?
+        std.sys.Fs.write(std.path.join(root, "top.bin"), std.bytes.of_str("1234567890"))?
+        std.sys.Fs.write(std.path.join(docs, "a.txt"), std.bytes.of_str("12345"))?
+        std.sys.Fs.write(std.path.join(sub, "b.txt"), std.bytes.of_str("123"))?
+        std.sys.Fs.write(std.path.join(pics, "p.jpg"), std.bytes.of_str("1234"))?
+        let found = scan_root(root)
+        let .Ok(scan) = found else { assert false; return }
+        assert scan.total == 22 && scan.file_count == 4 && scan.skipped == 0
+        assert scan.folders[0] == FolderRow { name: "docs", bytes: 8, files: 2 }
+        assert scan.folders[1].name == "pics" && scan.folders[1].bytes == 4
+        assert scan.files.len() == 4 && scan.files[0].path == "top.bin" && scan.files[0].bytes == 10
+        assert dir_bytes(docs) == 8
+        assert dir_bytes(std.path.join(root, "missing")) == 0
+        assert scan_root(std.path.join(docs, "a.txt")) is .Err("not a folder")
+        assert scan_root(std.path.join(root, "nope")) is .Err("could not read folder")
+    }
+}

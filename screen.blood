@@ -1,0 +1,366 @@
+/// The dashboard's state, how it is drawn, and what each key does.
+namespace disk
+
+pub const DRIVES: u64 = 0
+pub const FOLDERS: u64 = 1
+pub const FILES: u64 = 2
+pub const CLEANUP: u64 = 3
+const PANES: u64 = 4
+
+@derive(Copy)
+enum Tone { Plain, Quiet, Ok, Warn, Danger }
+
+struct Line { cells: Vec<str>, tone: Tone }
+
+pub struct State {
+    pub drives: Vec<disk.lib.Drive>,
+    pub folders: Vec<FolderRow>,
+    pub files: Vec<FileRow>,
+    pub cleanup: Vec<CleanupRow>,
+    pub root: str,
+    pub home: str,
+    pub total: u64,
+    pub file_count: u64,
+    pub skipped: u64,
+    pub loaded: Vec<bool>,
+    pub errors: Vec<str>,
+    pub tables: Vec<tui.kit.TableState>,
+    pub active: u64,
+    pub zoomed: bool,
+    pub filter: str,
+    pub filtering: bool,
+    /// Rows that fit in a pane, set on each draw so that keys know how far a page is.
+    pub view_rows: u64,
+}
+
+pub fn State.new(root: str, home: str) -> State {
+    State {
+        drives: [], folders: [], files: [], cleanup: [],
+        root: root.clone(), home: home.clone(), total: 0, file_count: 0, skipped: 0,
+        loaded: [false, false, false, false],
+        errors: ["", "", "", ""],
+        tables: Vec.filled(PANES, tui.kit.TableState.new()),
+        active: DRIVES,
+        zoomed: false,
+        filter: "",
+        filtering: false,
+        view_rows: 10,
+    }
+}
+
+fn matches(s: State, pane: u64, text: str) -> bool {
+    pane != s.active || s.filter.is_empty()
+        || std.text.ascii_lower_str(text).contains(std.text.ascii_lower_str(s.filter))
+}
+
+/// Indexes of the pane's rows that match the filter. The filter applies to the active pane only.
+fn visible(s: State, pane: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if pane == DRIVES {
+        for i in 0..s.drives.len() {
+            let d = s.drives[i]
+            if matches(s, pane, "${d.mount} ${disk.lib.format_bytes(d.total)} ${d.use_pct}%") { out.push(i) }
+        }
+    } else if pane == FOLDERS {
+        for i in 0..s.folders.len() {
+            let f = s.folders[i]
+            if matches(s, pane, "${f.name} ${disk.lib.format_bytes(f.bytes)}") { out.push(i) }
+        }
+    } else if pane == FILES {
+        for i in 0..s.files.len() { if matches(s, pane, s.files[i].path) { out.push(i) } }
+    } else {
+        for i in 0..s.cleanup.len() {
+            let c = s.cleanup[i]
+            if matches(s, pane, "${c.label} ${c.path}") { out.push(i) }
+        }
+    }
+    out
+}
+
+fn sort_folders(mut rows: Vec<FolderRow>) {
+    std.sort.sort_by_key(mut rows) { r => std.u64.MAX - r.bytes }
+}
+
+fn sort_files(mut rows: Vec<FileRow>) {
+    std.sort.sort_by_key(mut rows) { r => std.u64.MAX - r.bytes }
+}
+
+fn sort_cleanup(mut rows: Vec<CleanupRow>) {
+    std.sort.sort_by_key(mut rows) { r => std.u64.MAX - r.bytes }
+}
+
+fn clamp_all(mut s: State) {
+    for i in 0..PANES {
+        let n = visible(s, i).len()
+        let rows = s.view_rows
+        s.tables[i].clamp(n, rows)
+    }
+}
+
+fn loaded(mut s: State, pane: u64) {
+    s.loaded[pane] = true
+    s.errors[pane] = ""
+}
+
+pub fn update(mut s: State, move msg: Msg) -> tui.Action {
+    match move msg {
+        .Drives { rows } => { s.drives = rows; loaded(mut s, DRIVES) }
+        .Scanned { scan } => {
+            s.folders = scan.folders
+            sort_folders(mut s.folders)
+            s.files = scan.files
+            sort_files(mut s.files)
+            s.total = scan.total
+            s.file_count = scan.file_count
+            s.skipped = scan.skipped
+            loaded(mut s, FOLDERS)
+            loaded(mut s, FILES)
+        }
+        .Cleanup { rows } => {
+            s.cleanup = rows
+            sort_cleanup(mut s.cleanup)
+            loaded(mut s, CLEANUP)
+        }
+        .Failed { pane, reason } => {
+            s.errors[pane] = reason.clone()
+            s.loaded[pane] = true
+            if pane == FOLDERS {
+                s.errors[FILES] = reason
+                s.loaded[FILES] = true
+            }
+        }
+        .Focus { pane } => { focus(mut s, pane) }
+    }
+    clamp_all(mut s)
+    .Redraw
+}
+
+fn focus(mut s: State, pane: u64) {
+    if pane != s.active {
+        s.active = pane
+        s.filter = ""
+        s.filtering = false
+    }
+}
+
+pub fn on_event(mut s: State, ev: terminal.Event) -> tui.Action {
+    let (code, mods, kind) = match ev {
+        .Key { code, mods, kind, .. } => (code, mods, kind),
+        .Resize { .. } => { return .Redraw }
+        _ => { return .None }
+    }
+    if kind == terminal.KEY_RELEASE { return .None }
+    if (mods & terminal.MOD_CTRL) != 0 && code == 'c' { return .Quit }
+    if s.filtering {
+        if (mods & terminal.MOD_CTRL) == 0 { disk.lib.edit_filter(mut s.filter, mut s.filtering, code) }
+        clamp_all(mut s)
+        return .Redraw
+    }
+    let n = visible(s, s.active).len()
+    let rows = s.view_rows
+    let pane = s.active
+    if s.tables[pane].handle_key(ev, n, rows) { return .Redraw }
+    if mods & terminal.MOD_CTRL != 0 { return .None }
+    if code == 'q' { return .Quit }
+    if code == terminal.KEY_TAB {
+        let step = if mods & terminal.MOD_SHIFT != 0 { PANES - 1 } else { 1 }
+        focus(mut s, (s.active + step) % PANES)
+    } else if code >= '1' && code <= '4' {
+        focus(mut s, (code - '1').to_u64())
+    } else if code == terminal.KEY_ENTER || code == 'z' {
+        s.zoomed = !s.zoomed
+    } else if code == '/' {
+        focus(mut s, pane)
+        s.filtering = true
+    } else if code == terminal.KEY_ESCAPE {
+        s.filter = ""
+        s.zoomed = false
+    } else {
+        return .None
+    }
+    clamp_all(mut s)
+    .Redraw
+}
+
+fn columns(s: State, pane: u64) -> Vec<tui.kit.TableCol> {
+    if pane == DRIVES {
+        [disk.lib.column("MOUNT", .Fill), disk.lib.column("FREE", .fixed(8), true), disk.lib.column("SIZE", .fixed(8), true), disk.lib.column("USE", .fixed(5), true)]
+    } else if pane == FOLDERS {
+        [disk.lib.column("SIZE", .fixed(8), true), disk.lib.column("USE", .fixed(5), true), disk.lib.column("FOLDER", .Fill)]
+    } else if pane == FILES {
+        [disk.lib.column("SIZE", .fixed(8), true), disk.lib.column("FILE", .Fill)]
+    } else {
+        [disk.lib.column("SIZE", .fixed(8), true), disk.lib.column("WHAT", .fixed(16)), disk.lib.column("PATH", .Fill)]
+    }
+}
+
+fn folder_pct(s: State, bytes: u64) -> u64 {
+    if s.total == 0 { 0 } else { bytes * 100 / s.total }
+}
+
+fn line_at(s: State, pane: u64, i: u64) -> Line {
+    if pane == DRIVES {
+        let d = s.drives[i]
+        let tone: Tone = if d.use_pct >= 90 { .Danger } else if d.use_pct >= 80 { .Warn } else { .Plain }
+        Line { cells: [d.mount.clone(), disk.lib.format_bytes(d.free), disk.lib.format_bytes(d.total), "${d.use_pct}%"], tone }
+    } else if pane == FOLDERS {
+        let f = s.folders[i]
+        Line { cells: [disk.lib.format_bytes(f.bytes), "${folder_pct(s, f.bytes)}%", f.name.clone()], tone: .Plain }
+    } else if pane == FILES {
+        let f = s.files[i]
+        Line { cells: [disk.lib.format_bytes(f.bytes), f.path.clone()], tone: .Plain }
+    } else {
+        let c = s.cleanup[i]
+        Line { cells: [disk.lib.format_bytes(c.bytes), c.label.clone(), disk.lib.short_path(s.home, c.path)], tone: .Plain }
+    }
+}
+
+fn ink(th: tui.Theme, tone: Tone) -> ui.tokens.PackedColor {
+    match tone {
+        .Plain => th.text.foreground,
+        .Quiet => th.quiet.foreground,
+        .Ok => th.ok.foreground,
+        .Warn => th.warn.foreground,
+        .Danger => th.danger.foreground,
+    }
+}
+
+fn title(pane: u64) -> str {
+    if pane == DRIVES { "Drives" } else if pane == FOLDERS { "Folders" } else if pane == FILES { "Files" } else { "Cleanup" }
+}
+
+fn cleanup_total(s: State) -> u64 {
+    let sum: u64 = 0
+    for c in s.cleanup { sum += c.bytes }
+    sum
+}
+
+fn empty_text(s: State, pane: u64) -> str {
+    if !s.loaded[pane] {
+        if pane == DRIVES { "Loading…" } else { "Scanning…" }
+    } else if pane == s.active && !s.filter.is_empty() {
+        "No matches"
+    } else if pane == DRIVES {
+        "No drives found"
+    } else if pane == FOLDERS {
+        "No folders here"
+    } else if pane == FILES {
+        "No files here"
+    } else {
+        "No caches found"
+    }
+}
+
+fn draw_pane(s: State, mut v: tui.View<Msg>, pane: u64) {
+    let th = v.theme()
+    let active = pane == s.active
+    let items = visible(s, pane)
+    let table = s.tables[pane]
+    let cols = columns(s, pane)
+    v.col_keyed(title(pane), width: .FillWeight { weight: 1 }, height: .FillWeight { weight: 1 }, border: .Rounded, border_color: if active { th.border_focus } else { th.border }, padding: .x(1), clip: true) { mut v =>
+        v.on_click(.Focus { pane })
+        v.row(width: .Fill, height: .fixed(1), gap: 1) { mut v =>
+            v.text("${pane + 1} ${title(pane)}", foreground: if active { th.accent.foreground } else { th.title.foreground }, bold: true)
+            v.text("${items.len()}", foreground: th.quiet.foreground)
+            if pane == CLEANUP && !s.cleanup.is_empty() {
+                v.text(disk.lib.format_bytes(cleanup_total(s)), foreground: th.quiet.foreground)
+            }
+            if active && (s.filtering || !s.filter.is_empty()) {
+                v.text("/${s.filter}${if s.filtering { "▏" } else { "" }}", foreground: th.warn.foreground)
+            }
+            if !s.errors[pane].is_empty() { v.text_untrusted(s.errors[pane], foreground: th.danger.foreground) }
+        }
+        tui.kit.table_header(mut v, "head", cols, table, 1)
+        if items.is_empty() { v.text(empty_text(s, pane), foreground: th.quiet.foreground) }
+        let rows = s.view_rows
+        let (first, end) = table.visible_bounds(items.len(), rows)
+        for i in first..end {
+            let line = line_at(s, pane, items[i])
+            let color = ink(th, line.tone)
+            let picked = active && i == table.selected
+            v.indexed(i) { mut v =>
+                v.row_keyed("row", width: .Fill, height: .fixed(1), gap: 1, background: if picked { th.selected } else { ui.tokens.PackedColor.default() }) { mut v =>
+                    for c in 0..cols.len() {
+                        v.text_untrusted(line.cells[c], width: cols[c].width, height: .fixed(1), foreground: color, align: cols[c].align)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Shows all four panes, or only the active one when zoomed or when the terminal is small.
+pub fn draw(mut s: State, mut v: tui.View<Msg>) {
+    let w = v.width().to_u64()
+    let h = v.height().to_u64()
+    let th = v.theme()
+    let single = s.zoomed || w < 100 || h < 20
+    let pane_height = if single { h.saturating_sub(2) } else { h.saturating_sub(2) / 2 }
+    // Two border rows, the title and the column headings.
+    s.view_rows = std.num.max(pane_height.saturating_sub(4), 1)
+    clamp_all(mut s)
+    v.col(width: .Fill, height: .Fill) { mut v =>
+        v.row(width: .Fill, height: .fixed(1), gap: 2, padding: .x(1)) { mut v =>
+            v.text("disk", foreground: th.accent.foreground, bold: true)
+            v.text_untrusted(disk.lib.short_path(s.home, s.root), foreground: th.text.foreground)
+            if s.loaded[FOLDERS] {
+                let summary = "${disk.lib.format_bytes(s.total)} in ${disk.lib.format_count(s.file_count)} files"
+                if s.skipped > 0 { summary = "${summary} · ${s.skipped} skipped" }
+                v.text(summary, foreground: th.quiet.foreground)
+            } else {
+                v.text("scanning…", foreground: th.quiet.foreground)
+            }
+            if s.filtering || !s.filter.is_empty() {
+                v.text("/${s.filter}${if s.filtering { "▏" } else { "" }}", foreground: th.warn.foreground)
+            }
+        }
+        if single {
+            draw_pane(s, mut v, s.active)
+        } else {
+            for r in 0..2u64 {
+                v.row(width: .Fill, height: .fixed(pane_height.to_u16())) { mut v =>
+                    draw_pane(s, mut v, r * 2)
+                    draw_pane(s, mut v, r * 2 + 1)
+                }
+            }
+            v.spacer(.Fill, .Fill)
+        }
+        let hints: Vec<tui.kit.KeyHint> = if s.filtering {
+            [disk.lib.hint("type", "to filter"), disk.lib.hint("enter", "keep"), disk.lib.hint("esc", "clear")]
+        } else {
+            [disk.lib.hint("tab", "next pane"), disk.lib.hint("↑↓", "move"), disk.lib.hint("enter", "zoom"), disk.lib.hint("/", "filter"), disk.lib.hint("q", "quit")]
+        }
+        tui.kit.key_hints(mut v, "hints", hints)
+    }
+}
+
+/// The first rows of every pane as plain text.
+pub fn as_text(s: State) -> str {
+    let out = ""
+    out.push("Root: ${terminal.sanitize(disk.lib.short_path(s.home, s.root))}\n")
+    out.push("Drives: ${s.drives.len()}\n")
+    if !s.errors[DRIVES].is_empty() { out.push("  error: ${terminal.sanitize(s.errors[DRIVES])}\n") }
+    for i in 0..std.num.min(s.drives.len(), 10) {
+        let d = s.drives[i]
+        out.push("  ${terminal.sanitize(d.mount)}  ${d.use_pct}% used  (${disk.lib.format_bytes(d.free)} free of ${disk.lib.format_bytes(d.total)})\n")
+    }
+    out.push("Folders: ${s.folders.len()}\n")
+    if !s.errors[FOLDERS].is_empty() { out.push("  error: ${terminal.sanitize(s.errors[FOLDERS])}\n") }
+    for i in 0..std.num.min(s.folders.len(), 10) {
+        let f = s.folders[i]
+        out.push("  ${disk.lib.format_bytes(f.bytes)}  ${folder_pct(s, f.bytes)}%  ${terminal.sanitize(f.name)}\n")
+    }
+    out.push("Files: ${s.files.len()}\n")
+    if !s.errors[FILES].is_empty() && s.errors[FILES] != s.errors[FOLDERS] { out.push("  error: ${terminal.sanitize(s.errors[FILES])}\n") }
+    for i in 0..std.num.min(s.files.len(), 10) {
+        let f = s.files[i]
+        out.push("  ${disk.lib.format_bytes(f.bytes)}  ${terminal.sanitize(f.path)}\n")
+    }
+    out.push("Cleanup: ${s.cleanup.len()}\n")
+    if !s.errors[CLEANUP].is_empty() { out.push("  error: ${terminal.sanitize(s.errors[CLEANUP])}\n") }
+    for i in 0..std.num.min(s.cleanup.len(), 10) {
+        let c = s.cleanup[i]
+        out.push("  ${disk.lib.format_bytes(c.bytes)}  ${terminal.sanitize(c.label)}  ${terminal.sanitize(disk.lib.short_path(s.home, c.path))}\n")
+    }
+    out
+}

@@ -1,0 +1,151 @@
+/// Rows for the folder, file and cleanup panes, and the scan that fills them.
+namespace disk
+
+@derive(Eq, Show)
+pub struct FolderRow { pub name: str, pub bytes: u64, pub files: u64 }
+
+@derive(Eq, Show)
+pub struct FileRow { pub path: str, pub bytes: u64 }
+
+@derive(Eq, Show)
+pub struct CleanupRow { pub label: str, pub path: str, pub bytes: u64 }
+
+@derive(Eq, Show)
+pub struct Scan {
+    pub folders: Vec<FolderRow>,
+    pub files: Vec<FileRow>,
+    pub total: u64,
+    pub file_count: u64,
+    /// Entries that could not be read, usually because of permissions.
+    pub skipped: u64,
+}
+
+/// How many of the largest files are kept.
+pub const TOP_FILES: u64 = 100
+
+@derive(Copy)
+struct Totals { bytes: u64, files: u64, skipped: u64 }
+
+struct DirSummary { folder: FolderRow, totals: Totals, top: Vec<FileRow> }
+
+/// Adds `row` to the largest `TOP_FILES` rows, dropping the smallest when full.
+fn top_add(mut rows: Vec<FileRow>, move row: FileRow) {
+    if row.bytes == 0 { return }
+    if rows.len() < TOP_FILES {
+        rows.push(move row)
+        return
+    }
+    let worst: u64 = 0
+    for i in 1..rows.len() { if rows[i].bytes < rows[worst].bytes { worst = i } }
+    if rows[worst].bytes < row.bytes { rows[worst] = row }
+}
+
+fn file_size(path: str) -> Option<u64> needs { std.sys.Fs } {
+    let size: Option<u64> = try { .Some(std.sys.Fs.lstat(path)?.len) } catch { std.sys.IoError { .. } => .None }
+    size
+}
+
+/// Adds every file under `dir` to the totals and the largest-files list. Symlinks are not followed.
+fn walk_into(dir: str, rel: str, mut top: Vec<FileRow>, mut tot: Totals) needs { std.sys.Fs, std.tasks.Tasks } {
+    if std.tasks.scope_cancelled() { return }
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => { tot.skipped += 1; return } }
+    for e in entries {
+        if std.tasks.scope_cancelled() { return }
+        let full = std.path.join(dir, e.name)
+        if e.kind is .Dir {
+            let relp = if rel.is_empty() { e.name.clone() } else { std.path.join(rel, e.name) }
+            walk_into(full, relp, mut top, mut tot)
+        } else if e.kind is .File {
+            if file_size(full) is .Some(n) {
+                let relp = if rel.is_empty() { e.name.clone() } else { std.path.join(rel, e.name) }
+                tot.bytes += n
+                tot.files += 1
+                top_add(mut top, move FileRow { path: relp, bytes: n })
+            } else {
+                tot.skipped += 1
+            }
+        }
+    }
+}
+
+/// Sizes one folder directly inside the scanned root. Runs on a task pool worker.
+fn scan_top(full: str) -> DirSummary needs { std.sys.Fs, std.tasks.Tasks } {
+    let name = disk.lib.base_name(full)
+    let top: Vec<FileRow> = []
+    let tot = Totals { bytes: 0, files: 0, skipped: 0 }
+    walk_into(full, name, mut top, mut tot)
+    DirSummary {
+        folder: FolderRow { name: name.clone(), bytes: tot.bytes, files: tot.files },
+        totals: tot,
+        top,
+    }
+}
+
+/// Sizes every folder directly inside `root` and finds its largest files.
+pub fn scan_root(root: str) -> Result<Scan, str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let meta: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(root)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(st) = meta else { return .Err("could not read folder") }
+    if st.kind is .Dir { } else { return .Err("not a folder") }
+    let entries = try { std.sys.Fs.list(root)? } catch { std.sys.IoError { .. } => { return .Err("could not read folder") } }
+    let dirs: Vec<str> = []
+    let folders: Vec<FolderRow> = []
+    let files: Vec<FileRow> = []
+    let total: u64 = 0
+    let file_count: u64 = 0
+    let skipped: u64 = 0
+    for e in entries {
+        let full = std.path.join(root, e.name)
+        if e.kind is .Dir {
+            dirs.push(full)
+        } else if e.kind is .File {
+            if file_size(full) is .Some(n) {
+                total += n
+                file_count += 1
+                top_add(mut files, move FileRow { path: e.name.clone(), bytes: n })
+            } else {
+                skipped += 1
+            }
+        }
+    }
+    let summaries = std.tasks.par_map(dirs) { d => scan_top(d) }
+    for s in summaries {
+        folders.push(FolderRow { name: s.folder.name.clone(), bytes: s.folder.bytes, files: s.folder.files })
+        total += s.totals.bytes
+        file_count += s.totals.files
+        skipped += s.totals.skipped
+        for f in s.top { top_add(mut files, move FileRow { path: f.path.clone(), bytes: f.bytes }) }
+    }
+    std.sort.sort_by_key(mut folders) { f => std.u64.MAX - f.bytes }
+    std.sort.sort_by_key(mut files) { f => std.u64.MAX - f.bytes }
+    if files.len() > TOP_FILES { files.truncate(TOP_FILES) }
+    .Ok(Scan { folders, files, total, file_count, skipped })
+}
+
+fn size_into(dir: str, mut tot: u64) needs { std.sys.Fs, std.tasks.Tasks } {
+    if std.tasks.scope_cancelled() { return }
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => { return } }
+    for e in entries {
+        if std.tasks.scope_cancelled() { return }
+        let full = std.path.join(dir, e.name)
+        if e.kind is .Dir {
+            size_into(full, mut tot)
+        } else if e.kind is .File {
+            if file_size(full) is .Some(n) { tot += n }
+        }
+    }
+}
+
+/// Total bytes of the files under `path`. Missing paths and symlinks count as zero.
+pub fn dir_bytes(path: str) -> u64 needs { std.sys.Fs, std.tasks.Tasks } {
+    let meta: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(path)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(st) = meta else { return 0 }
+    if st.kind is .Dir {
+        let total: u64 = 0
+        size_into(path, mut total)
+        total
+    } else if st.kind is .File {
+        st.len
+    } else {
+        0
+    }
+}
