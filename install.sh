@@ -25,9 +25,20 @@ file="blood-disk-$target.tar.gz"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
+# Gives up on a connection that does not open or that stalls, instead of waiting for minutes.
+fetch() {
+  for try in 1 2 3; do
+    if curl -fsSL --proto '=https' --connect-timeout 15 --speed-limit 1000 --speed-time 20 "$@"; then return 0; else code=$?; fi
+    # 22 means the server answered with an error, so trying again would not help.
+    [ "$code" != 22 ] && [ "$try" != 3 ] || return 1
+    echo "The connection failed. Trying again..." >&2
+    sleep 2
+  done
+}
+
 echo "Downloading $file..."
-curl -fsSL --proto '=https' --retry 3 "$base/$file" -o "$tmp/$file" || die "could not download $base/$file"
-curl -fsSL --proto '=https' --retry 3 "$base/SHA256SUMS.txt" -o "$tmp/sums" || die "could not download the checksums"
+fetch "$base/$file" -o "$tmp/$file" || die "could not download $base/$file"
+fetch "$base/SHA256SUMS.txt" -o "$tmp/sums" || die "could not download the checksums"
 want=$(awk -v f="$file" '$2 == f { print $1 }' "$tmp/sums")
 if command -v sha256sum >/dev/null 2>&1; then got=$(sha256sum "$tmp/$file"); else got=$(shasum -a 256 "$tmp/$file"); fi
 [ -n "$want" ] && [ "${got%% *}" = "$want" ] || die "the download does not match its checksum"

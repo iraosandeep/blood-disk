@@ -29,6 +29,11 @@ pub fn capture(program: str, args: Vec<str>, seconds: u64) -> Result<std.sys.Out
     }
 }
 
+/// Runs a program and returns its standard output, or `""` if it could not run.
+pub fn output_of(program: str, args: Vec<str>, seconds: u64) -> str needs { std.sys.Process } {
+    match capture(program, args, seconds) { .Ok(out) => out.stdout.clone(), .Err(_) => "" }
+}
+
 /// Drops the system's helper mounts and pseudo filesystems that only add noise.
 fn keep_drive(fs: str, mount: str, macos: bool) -> bool {
     if macos {

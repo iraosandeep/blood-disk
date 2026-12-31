@@ -63,6 +63,12 @@ jobs:
             newest=$(echo "$needs" | grep -E '^GLIBC_[0-9.]+$' | tail -1)
             [ "$(printf '%s\n' "$newest" GLIBC_2.34 | sort -V | tail -1)" = GLIBC_2.34 ]
           done
+      - name: Check the version
+        run: |
+          want=$(sed -n 's/.*version: "\(.*\)".*/\1/p' package.blood | head -1)
+          [ "$(./dist/blood-disk version | tr -d '\r')" = "blood-disk $want" ]
+          if [ "$GITHUB_REF_TYPE" = tag ]; then [ "$GITHUB_REF_NAME" = "v$want" ]; fi
+          ./dist/blood-disk help
       - name: Read this folder
         run: |
           ./dist/blood-disk --once . | tee out.txt
@@ -143,11 +149,20 @@ jobs:
         run: |
           sh install.sh
           "$HOME/.local/bin/blood-disk" --once .
+          "$HOME/.local/bin/blood-disk" update --check
+          "$HOME/.local/bin/blood-disk" update --force
+          "$HOME/.local/bin/blood-disk" version
+          "$HOME/.local/bin/blood-disk" uninstall
+          [ ! -e "$HOME/.local/bin/blood-disk" ]
       - if: runner.os == 'Windows'
         shell: powershell
         run: |
           Get-Content -Raw install.ps1 | Invoke-Expression
           $dir = "$env:LOCALAPPDATA\Programs\blood-disk"
           & "$dir\blood-disk.exe" --once .
+          if ($LASTEXITCODE) { exit 1 }
+          & "$dir\blood-disk.exe" update --force
+          if ($LASTEXITCODE) { exit 1 }
+          & "$dir\blood-disk.exe" version
           if ($LASTEXITCODE) { exit 1 }
           if ([Environment]::GetEnvironmentVariable('Path', 'User') -notlike "*$dir*") { throw 'not on PATH' }

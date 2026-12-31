@@ -1,0 +1,150 @@
+/// The commands that manage the program itself: help, version, update and uninstall.
+namespace disk
+
+/// Must match `version` in `package.blood`. The build checks that it does.
+const VERSION: str = "0.2.0"
+const NAME: str = "blood-disk"
+const REPO: str = "iraosandeep/blood-disk"
+
+@derive(Copy, Eq, Show)
+enum Command { Help, Version, Update { check: bool, force: bool }, Uninstall, Invalid }
+
+/// `.None` means the arguments start the app instead of naming a command.
+fn parse_command(args: Vec<str>) -> Option<Command> {
+    if args.is_empty() { return .None }
+    let first = args[0].clone()
+    if (args.any { a => a == "--help" || a == "-h" }) { return .Some(.Help) }
+    if first == "update" {
+        let check = false
+        let force = false
+        for i in 1..args.len() {
+            if args[i] == "--check" { check = true } else if args[i] == "--force" { force = true } else { return .Some(.Invalid) }
+        }
+        return .Some(.Update { check, force })
+    }
+    let found: Command = match first {
+        "help" => .Help,
+        "version" | "--version" | "-V" => .Version,
+        "uninstall" => .Uninstall,
+        _ => { return .None }
+    }
+    .Some(if args.len() == 1 { found } else { .Invalid })
+}
+
+/// Reads "v1.2.3" or "1.2.3".
+fn parse_version(s: str) -> Option<(u64, u64, u64)> {
+    let parts = (if s.starts_with("v") { s[1..s.len()].clone() } else { s.clone() }).split(".")
+    if parts.len() != 3 { return .None }
+    let .Some(a) = disk.lib.number(parts[0]) else { return .None }
+    let .Some(b) = disk.lib.number(parts[1]) else { return .None }
+    let .Some(c) = disk.lib.number(parts[2]) else { return .None }
+    .Some((a, b, c))
+}
+
+/// Whether version `a` is later than `b`.
+fn is_newer(a: str, b: str) -> bool {
+    let .Some((a1, a2, a3)) = parse_version(a) else { return false }
+    let .Some((b1, b2, b3)) = parse_version(b) else { return false }
+    a1 > b1 || a1 == b1 && (a2 > b2 || a2 == b2 && a3 > b3)
+}
+
+/// The tag at the end of the address that GitHub's "latest release" link leads to.
+fn tag_from_url(url: str) -> Option<str> {
+    let parts = url.trim().split("/releases/tag/")
+    if parts.len() == 2 && parse_version(parts[1]) is .Some(_) { .Some(parts[1].clone()) } else { .None }
+}
+
+fn latest_tag() -> Option<str> needs { std.sys.Process } {
+    let nowhere = if std.os.target() is .Windows { "NUL" } else { "/dev/null" }
+    let args: Vec<str> = ["-fsSLI", "--connect-timeout", "15", "--max-time", "30", "--retry", "2", "-o", nowhere, "-w", "%{url_effective}", "https://github.com/${REPO}/releases/latest"]
+    tag_from_url(disk.lib.output_of("curl", args, 100))
+}
+
+fn say(text: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out("${text}\n")?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// The folder this program was installed in, or `.None` for a copy built inside its source folder.
+fn install_folder() -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    let own: Option<str> = try std.sys.Process.self_path()
+    let .Some(path) = own else { return .None }
+    let folder = std.path.parent(std.path.resolve(path) ?? path) ?? ""
+    if folder.is_empty() || (std.sys.Fs.exists(std.path.join(folder, "package.blood")) ?? false) { .None } else { .Some(folder) }
+}
+
+/// Runs the release's own installer, which checks the download before replacing anything.
+fn install(tag: str, folder: str) -> bool needs { std.sys.Process, std.sys.Env } {
+    let windows = std.os.target() is .Windows
+    let script = "https://raw.githubusercontent.com/${REPO}/${tag}/install.${if windows { "ps1" } else { "sh" }}"
+    let cmd = std.sys.command(if windows { "powershell" } else { "sh" })
+    let args: Vec<str> = if windows {
+        ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", r"$ErrorActionPreference='Stop';Invoke-RestMethod -UseBasicParsing -TimeoutSec 60 $env:INSTALL_SCRIPT|Invoke-Expression"]
+    } else {
+        ["-c", r"set -ef; IFS=; script=$(curl -fsSL --connect-timeout 15 --max-time 60 --retry 3 $INSTALL_SCRIPT); printf '%s\n' $script | sh"]
+    }
+    for a in args { std.sys.arg(mut cmd, a) }
+    // Passed as variables, so nothing in a folder's name can run as a command.
+    let env: Vec<str> = ["INSTALL_DIR=${folder}", "VERSION=${tag}", "INSTALL_SCRIPT=${script}"]
+    for (key, value) in std.sys.Env.vars() {
+        if key != "INSTALL_DIR" && key != "VERSION" && key != "INSTALL_SCRIPT" && !key.is_empty() { env.push("${key}=${value}") }
+    }
+    cmd.env = .Some(env)
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    try { std.sys.Process.run_status(cmd)?.status is .Code { code: 0 } } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn update_self(check: bool, force: bool) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let .Some(tag) = latest_tag() else {
+        std.sys.Stdio.eprintln("Could not reach GitHub to look for a new version. Check your connection and try again.")
+        return 1
+    }
+    let newer = is_newer(tag, VERSION)
+    if check {
+        say(if newer { "${tag} is available. You have v${VERSION}. Run: ${NAME} update" } else { "You have the latest version, v${VERSION}." })
+        return 0
+    }
+    if !newer && !force {
+        say("You have the latest version, v${VERSION}.")
+        return 0
+    }
+    let .Some(folder) = install_folder() else {
+        std.sys.Stdio.eprintln("This copy was built from source. Update it with git pull, then build it again.")
+        return 1
+    }
+    if !install(tag, folder) {
+        std.sys.Stdio.eprintln("The update did not finish. You still have v${VERSION}.")
+        return 1
+    }
+    say("Updated from v${VERSION} to ${tag}.")
+    0
+}
+
+fn uninstall_self() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    let .Some(folder) = install_folder() else {
+        std.sys.Stdio.eprintln("This copy was built from source. Delete its folder to remove it.")
+        return 1
+    }
+    if std.os.target() is .Windows {
+        say("Windows can't delete a program while it runs. To finish, delete this folder:\n  ${folder}")
+        return 0
+    }
+    let path = std.path.join(folder, NAME)
+    let removed = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+    if !removed {
+        std.sys.Stdio.eprintln("Could not delete ${path}")
+        return 1
+    }
+    say("Removed ${path}. ${NAME} kept no other files.")
+    0
+}
+
+fn run_command(c: Command) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    match c {
+        .Help => { say(USAGE); 0 }
+        .Version => { say("${NAME} ${VERSION}"); 0 }
+        .Update { check, force } => update_self(check, force),
+        .Uninstall => uninstall_self(),
+        .Invalid => { std.sys.Stdio.eprintln(USAGE); 2 }
+    }
+}

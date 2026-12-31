@@ -20,7 +20,7 @@ Windows, in PowerShell:
 irm https://raw.githubusercontent.com/iraosandeep/blood-disk/main/install.ps1 | iex
 ```
 
-The installers check each download's SHA-256 and don't need administrator rights. Set `INSTALL_DIR` to choose another folder. To uninstall, delete `blood-disk` from `~/.local/bin`, or `%LOCALAPPDATA%\Programs\blood-disk` on Windows.
+The installers check each download's SHA-256 and don't need administrator rights. Set `INSTALL_DIR` to choose another folder.
 
 | System | Needs |
 |---|---|
@@ -29,6 +29,17 @@ The installers check each download's SHA-256 and don't need administrator rights
 | Windows 10 or 11 | x86-64; experimental, because Blood's Windows support is |
 
 The drives pane uses `df` on macOS and Linux and PowerShell on Windows.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `blood-disk help` | Lists every command, option and key |
+| `blood-disk version` | Prints the version |
+| `blood-disk update` | Installs the latest version. Add `--check` to only look, or `--force` to reinstall |
+| `blood-disk uninstall` | Removes the program |
+
+Versions before 0.2.0 don't have these commands. To update one, run the install command again.
 
 ## Use
 

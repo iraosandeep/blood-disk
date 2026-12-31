@@ -1,0 +1,21 @@
+namespace disk
+
+test "commands are told apart from options" {
+    assert parse_command(["--help"]) == .Some(.Help) && parse_command(["--once", "-h"]) == .Some(.Help) && parse_command(["help"]) == .Some(.Help)
+    assert parse_command(["version"]) == .Some(.Version) && parse_command(["-V"]) == .Some(.Version)
+    assert parse_command(["update"]) == .Some(.Update { check: false, force: false })
+    assert parse_command(["update", "--check"]) == .Some(.Update { check: true, force: false })
+    assert parse_command(["update", "now"]) == .Some(.Invalid) && parse_command(["uninstall", "x"]) == .Some(.Invalid)
+    assert parse_command([]) is .None && parse_command(["--once"]) is .None
+}
+
+test "versions compare by number" {
+    assert is_newer("v0.10.0", "0.9.9") && is_newer("v1.0.0", "0.99.99") && is_newer("0.2.1", "0.2.0")
+    assert !is_newer("v0.2.0", "0.2.0") && !is_newer("v0.1.9", "0.2.0") && !is_newer("nightly", "0.2.0")
+}
+
+test "the latest tag comes from the release address" {
+    assert tag_from_url("https://github.com/a/b/releases/tag/v1.2.3") == .Some("v1.2.3")
+    assert tag_from_url("https://github.com/a/b/releases") is .None && tag_from_url("https://github.com/a/b/releases/tag/v1;x") is .None
+    assert tag_from_url("") is .None
+}

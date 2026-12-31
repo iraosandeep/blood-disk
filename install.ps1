@@ -13,14 +13,24 @@
     New-Item -ItemType Directory $tmp | Out-Null
     try {
         Write-Host "Downloading $file..."
-        Invoke-WebRequest -UseBasicParsing "$base/$file" -OutFile "$tmp\$file"
-        Invoke-WebRequest -UseBasicParsing "$base/SHA256SUMS.txt" -OutFile "$tmp\sums.txt"
+        foreach ($get in @(@($file, $file), @('SHA256SUMS.txt', 'sums.txt'))) {
+            for ($try = 1; ; $try++) {
+                try { Invoke-WebRequest -UseBasicParsing -TimeoutSec 60 "$base/$($get[0])" -OutFile "$tmp\$($get[1])"; break }
+                catch { if ($try -ge 3) { throw }; Write-Host 'The connection failed. Trying again...'; Start-Sleep 2 }
+            }
+        }
         $line = Get-Content "$tmp\sums.txt" | Where-Object { ($_ -split '\s+')[1] -eq $file }
         $got = (Get-FileHash "$tmp\$file" -Algorithm SHA256).Hash
         if (-not $line -or ($line -split '\s+')[0] -ne $got) { throw 'The download does not match its checksum.' }
         Expand-Archive "$tmp\$file" "$tmp\out"
         New-Item -ItemType Directory -Force $dir | Out-Null
-        Copy-Item "$tmp\out\*.exe" $dir -Force
+        # Windows can't overwrite a program that is running, but it can rename one.
+        $exe = Join-Path $dir 'blood-disk.exe'
+        Remove-Item "$exe.old" -Force -ErrorAction SilentlyContinue
+        if (Test-Path $exe) { Move-Item $exe "$exe.old" -Force }
+        try { Copy-Item "$tmp\out\blood-disk.exe" $exe -Force }
+        catch { if (Test-Path "$exe.old") { Move-Item "$exe.old" $exe -Force }; throw }
+        Remove-Item "$exe.old" -Force -ErrorAction SilentlyContinue
     } finally {
         Remove-Item -Recurse -Force $tmp
     }

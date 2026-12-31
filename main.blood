@@ -1,7 +1,7 @@
 /// Shows where disk space goes: drives, largest folders and files, and known caches.
 namespace disk
 
-const USAGE: str = "usage: blood-disk [--once] [FOLDER]\n\nShows where disk space goes: drives, largest folders and files, and caches.\nScans FOLDER (default: your home folder).\n--once prints one reading as text and exits.\n"
+const USAGE: str = "blood-disk: where disk space goes on one screen\n\nUsage:\n  blood-disk [OPTIONS] [FOLDER]   Open the dashboard\n  blood-disk update               Install the latest version\n  blood-disk update --check       Only say whether there is a new version\n  blood-disk version              Print the version\n  blood-disk uninstall            Remove the program\n  blood-disk help                 Print this help\n\nScans FOLDER, which defaults to your home folder. For a folder named like a command, write ./update.\n\nOptions:\n  --once   Print one reading as text and exit\n\nKeys:\n  tab, 1-4   switch pane        /   filter\n  up, down   move               enter or z   zoom\n  esc        clear             q   quit"
 
 struct Options { root: str, once: bool }
 
@@ -46,7 +46,9 @@ fn print_once(root: str, home: str) -> bool needs { std.sys.Process, std.sys.Fs,
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
-        let .Some(options) = parse_args(std.os.args()) else {
+        let args = std.os.args()
+        if parse_command(args) is .Some(c) { return run_command(c) }
+        let .Some(options) = parse_args(args) else {
             std.sys.Stdio.eprintln(USAGE)
             return 2
         }
