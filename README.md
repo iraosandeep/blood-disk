@@ -2,6 +2,8 @@
 
 Shows where disk space goes on one terminal screen: drives, the largest folders and files in a folder, and the caches you can clear, on macOS, Linux and Windows. It only reads information, and sends nothing off your computer.
 
+![blood-disk showing drives, largest folders and files, and cleanup candidates](docs/screenshot.png)
+
 Written in [Blood](https://github.com/anomalyco/blood).
 
 ## Install
